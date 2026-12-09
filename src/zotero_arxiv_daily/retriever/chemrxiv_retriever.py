@@ -3,6 +3,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from time import sleep
 from typing import Any
+from urllib.parse import quote
 
 import requests
 from loguru import logger
@@ -148,4 +149,116 @@ class ChemrxivRetriever(BaseRetriever):
             url=url,
             pdf_url=pdf_url,
             full_text=full_text,
+        )
+
+
+@register_retriever("crossref")
+class CrossrefJournalRetriever(BaseRetriever):
+    """Search recent journal deposits for the three research topics."""
+
+    api_url = "https://api.crossref.org/works"
+    local_timezone = timezone(timedelta(hours=8))
+    searches = {
+        "icing": (
+            "anti icing deicing aircraft wind turbine ice accretion ice detection",
+            "aircraft icing sensor ice detection monitoring ice adhesion electrothermal deicing",
+        ),
+        "electronic_glass": (
+            "electronic grade woven glass fibre cloth glass fabric printed circuit copper clad laminate",
+            "glass fiber fabric yarn low dielectric glass cloth high frequency electronic substrate",
+        ),
+        "graphene": (
+            "graphene electrothermal Joule heating deicing conductive films coatings composites",
+            "graphene conductive textile yarn strain pressure temperature sensor flexible composite",
+        ),
+    }
+    icing = re.compile(
+        r"\b(?:anti[\s-]?icing|de[\s-]?icing|icephobic|ice (?:accretion|adhesion|detection|monitoring|sensing)|icing (?:detection|monitoring|sensor\w*)|(?:aircraft|wing|blade) icing)\b",
+        re.IGNORECASE,
+    )
+    glass = re.compile(r"\b(?:glass[\s-]*(?:fib(?:er|re)s?|cloth|fabric|yarn|filament)|fibreglass|fiberglass)\b", re.IGNORECASE)
+    electronics = re.compile(
+        r"\b(?:printed circuit|copper[\s-]?clad|electronic[\s-]+grad\w*|electronic glass|electronic cloth|electronic packaging|low[\s-]+(?:dielectric|permittivity)|dielectric loss|pcb)\b",
+        re.IGNORECASE,
+    )
+    graphene = re.compile(r"\b(?:graphene|rgo)\b", re.IGNORECASE)
+    graphene_application = re.compile(
+        r"\b(?:electrothermal|joule heat\w*|electrical heat\w*|conductive[\s-]+(?:film|textile|yarn|composite|fiber|fibre)\w*|(?:strain|pressure|temperature|ice|icing) sens\w*|de[\s-]?icing|anti[\s-]?icing)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _matches_topic(cls, topic: str, text: str) -> bool:
+        text = re.sub(r"[\u2010-\u2015]", "-", text)
+        if topic == "icing":
+            return bool(cls.icing.search(text))
+        if topic == "electronic_glass":
+            return bool(cls.glass.search(text) and cls.electronics.search(text))
+        return bool(cls.graphene.search(text) and cls.graphene_application.search(text))
+
+    def _retrieve_raw_papers(self) -> list[dict[str, Any]]:
+        now = datetime.now(self.local_timezone)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        debug = self.config.executor.debug
+        end = now if debug else midnight
+        start = (midnight - timedelta(days=7 if debug else 1)).astimezone(timezone.utc)
+        end_date = end.astimezone(timezone.utc).date()
+        date_filter = f"type:journal-article,from-created-date:{start.date()},until-created-date:{end_date}"
+        seen = set()
+        papers = []
+        successful_searches = 0
+        for topic, queries in self.searches.items():
+            topic_papers = []
+            limit = 1 if debug else 8
+            for query in queries:
+                try:
+                    response = requests.get(
+                        self.api_url,
+                        params={
+                            "filter": date_filter,
+                            "query.bibliographic": query,
+                            "rows": 35,
+                            "select": "DOI,title,abstract,author,created",
+                        },
+                        headers=ChemrxivRetriever.request_headers,
+                        timeout=25,
+                    )
+                    response.raise_for_status()
+                    items = response.json()["message"]["items"]
+                except (requests.RequestException, ValueError, KeyError) as exc:
+                    logger.warning(f"Crossref search failed for {topic}: {exc}")
+                    continue
+                successful_searches += 1
+                for item in items:
+                    doi = (item.get("DOI") or "").strip().lower()
+                    created = ChemrxivRetriever._parse_date(item.get("created", {}).get("date-time"))
+                    if not doi or doi in seen or created is None or not start <= created < end:
+                        continue
+                    titles = item.get("title") or []
+                    title = ChemrxivRetriever._clean_text(titles[0] if titles else "")
+                    abstract = ChemrxivRetriever._clean_text(item.get("abstract"))
+                    if not title or not abstract or not self._matches_topic(topic, f"{title} {abstract}"):
+                        continue
+                    seen.add(doi)
+                    topic_papers.append(item)
+                    if len(topic_papers) >= limit:
+                        break
+                if len(topic_papers) >= limit:
+                    break
+            logger.info(f"Crossref matched {len(topic_papers)} papers for {topic}")
+            papers.extend(topic_papers)
+        if not successful_searches:
+            raise RuntimeError("All Crossref topic searches failed")
+        return papers
+
+    def convert_to_paper(self, raw_paper: dict[str, Any]) -> Paper:
+        return Paper(
+            source=self.name,
+            title=ChemrxivRetriever._clean_text(raw_paper["title"][0]),
+            authors=[
+                name for author in raw_paper.get("author", [])
+                if (name := ChemrxivRetriever._author_name(author))
+            ],
+            abstract=ChemrxivRetriever._clean_text(raw_paper["abstract"]),
+            url=f"https://doi.org/{quote(raw_paper['DOI'], safe='/')}",
         )
